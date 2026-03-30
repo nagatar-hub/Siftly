@@ -58,7 +58,7 @@ const STAGE_INFO: Record<NonNullable<Stage>, { label: string; icon: React.ReactN
   parallel: {
     label: 'Processing all stages in parallel',
     icon: <Sparkles size={14} />,
-    desc: 'Vision, enrichment, and categorization running concurrently across 20 workers',
+    desc: 'Vision, enrichment, and categorization running with adaptive worker limits',
   },
 }
 
@@ -89,6 +89,22 @@ const BOOKMARKLET_SCRIPT = `(async function(){
     cursor:'pointer',fontSize:'14px',fontWeight:'700',
     boxShadow:'0 0 0 2px rgba(99,102,241,.4),0 4px 16px rgba(0,0,0,.4)',
     fontFamily:'system-ui,sans-serif'});
+  function compactTweet(t){
+    return {
+      __typename:t&&t.__typename,
+      rest_id:t&&t.rest_id,
+      legacy:t&&t.legacy,
+      core:t&&t.core,
+      note_tweet:t&&t.note_tweet,
+      article:t&&t.article,
+      quoted_status_result:t&&t.quoted_status_result,
+      quoted_tweet_result:t&&t.quoted_tweet_result,
+      quoted_status:t&&t.quoted_status,
+      quoted_tweet:t&&t.quoted_tweet,
+      quoted_tweet_id_str:t&&t.quoted_tweet_id_str,
+      quoted_status_id_str:t&&t.quoted_status_id_str
+    };
+  }
   function addTweet(t){
     if(!t||!t.rest_id||seen.has(t.rest_id))return;
     seen.add(t.rest_id);
@@ -110,7 +126,8 @@ const BOOKMARKLET_SCRIPT = `(async function(){
       avatar:usr.profile_image_url_https||'',timestamp:leg.created_at||'',
       text:leg.full_text||leg.text||'',media:media,
       hashtags:(leg.entities&&leg.entities.hashtags||[]).map(function(h){return h.text;}),
-      urls:(leg.entities&&leg.entities.urls||[]).map(function(u){return u.expanded_url;}).filter(Boolean)});
+      urls:(leg.entities&&leg.entities.urls||[]).map(function(u){return u.expanded_url;}).filter(Boolean),
+      rawTweet:compactTweet(t)});
     btn.textContent='Export '+all.length+' '+label+' \u2192';
   }
   function processEntry(e){
@@ -219,6 +236,22 @@ const CONSOLE_SCRIPT = `(async function() {
   const source = isLikes ? 'like' : 'bookmark';
   const label = isLikes ? 'likes' : 'bookmarks';
   const all = [], seen = new Set();
+  function compactTweet(t) {
+    return {
+      __typename: t?.__typename,
+      rest_id: t?.rest_id,
+      legacy: t?.legacy,
+      core: t?.core,
+      note_tweet: t?.note_tweet,
+      article: t?.article,
+      quoted_status_result: t?.quoted_status_result,
+      quoted_tweet_result: t?.quoted_tweet_result,
+      quoted_status: t?.quoted_status,
+      quoted_tweet: t?.quoted_tweet,
+      quoted_tweet_id_str: t?.quoted_tweet_id_str,
+      quoted_status_id_str: t?.quoted_status_id_str,
+    };
+  }
   function addTweet(t) {
     if (!t?.rest_id || seen.has(t.rest_id)) return;
     seen.add(t.rest_id);
@@ -238,7 +271,8 @@ const CONSOLE_SCRIPT = `(async function() {
       id: t.rest_id, author: usr.name ?? 'Unknown', handle: '@' + (usr.screen_name ?? 'unknown'),
       timestamp: leg.created_at ?? '', text: leg.full_text ?? leg.text ?? '', media,
       hashtags: (leg.entities?.hashtags ?? []).map(h => h.text),
-      urls: (leg.entities?.urls ?? []).map(u => u.expanded_url).filter(Boolean)
+      urls: (leg.entities?.urls ?? []).map(u => u.expanded_url).filter(Boolean),
+      rawTweet: compactTweet(t)
     });
     btn.textContent = \`Export \${all.length} \${label} →\`;
   }

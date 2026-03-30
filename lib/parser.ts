@@ -51,53 +51,119 @@ interface TwitterUser {
   name?: string
 }
 
+interface TwitterArticleResult {
+  title?: string
+  content?: string
+}
+
 interface RawTweet {
+  __typename?: string
   id_str?: string
   id?: string | number
+  rest_id?: string
   full_text?: string
   text?: string
   created_at?: string
   user?: TwitterUser
+  core?: {
+    user_results?: {
+      result?: {
+        legacy?: TwitterUser
+      }
+    }
+  }
+  legacy?: {
+    full_text?: string
+    text?: string
+    created_at?: string
+    entities?: TwitterEntities
+    extended_entities?: {
+      media?: TwitterMediaEntity[]
+    }
+  }
+  note_tweet?: {
+    note_tweet_results?: {
+      result?: {
+        text?: string
+      }
+    }
+  }
+  article?: {
+    article_results?: {
+      result?: TwitterArticleResult
+    }
+  }
   entities?: TwitterEntities
   extended_entities?: {
     media?: TwitterMediaEntity[]
   }
+  tweet?: RawTweet
   [key: string]: unknown
 }
 
+function unwrapTweet(tweet: RawTweet): RawTweet {
+  if (
+    (tweet.__typename === 'TweetWithVisibilityResults' || tweet.__typename === 'TweetWithVisibilityResult') &&
+    tweet.tweet
+  ) {
+    return tweet.tweet
+  }
+  return tweet
+}
+
 function extractTweetId(tweet: RawTweet): string | null {
-  const raw = tweet.id_str ?? tweet.id
+  const unwrapped = unwrapTweet(tweet)
+  const raw = unwrapped.rest_id ?? unwrapped.id_str ?? unwrapped.id
   if (raw == null) return null
   return String(raw)
 }
 
 function extractText(tweet: RawTweet): string {
-  return tweet.full_text ?? tweet.text ?? ''
+  const unwrapped = unwrapTweet(tweet)
+  if (unwrapped.note_tweet?.note_tweet_results?.result?.text) {
+    return unwrapped.note_tweet.note_tweet_results.result.text
+  }
+
+  const article = unwrapped.article?.article_results?.result
+  if (article) {
+    const parts = [article.title, article.content].filter(
+      (value): value is string => typeof value === 'string' && value.length > 0,
+    )
+    if (parts.length > 0) return parts.join('\n\n')
+  }
+
+  return unwrapped.legacy?.full_text ?? unwrapped.legacy?.text ?? unwrapped.full_text ?? unwrapped.text ?? ''
 }
 
 function extractAuthorHandle(tweet: RawTweet): string {
-  return tweet.user?.screen_name ?? 'unknown'
+  const unwrapped = unwrapTweet(tweet)
+  return unwrapped.core?.user_results?.result?.legacy?.screen_name ?? unwrapped.user?.screen_name ?? 'unknown'
 }
 
 function extractAuthorName(tweet: RawTweet): string {
-  return tweet.user?.name ?? 'Unknown'
+  const unwrapped = unwrapTweet(tweet)
+  return unwrapped.core?.user_results?.result?.legacy?.name ?? unwrapped.user?.name ?? 'Unknown'
 }
 
 function extractCreatedAt(tweet: RawTweet): Date | null {
-  if (!tweet.created_at) return null
-  const parsed = new Date(tweet.created_at)
+  const unwrapped = unwrapTweet(tweet)
+  const raw = unwrapped.legacy?.created_at ?? unwrapped.created_at
+  if (!raw) return null
+  const parsed = new Date(raw)
   return isNaN(parsed.getTime()) ? null : parsed
 }
 
 function extractHashtags(tweet: RawTweet): string[] {
-  const tags = tweet.entities?.hashtags ?? []
+  const unwrapped = unwrapTweet(tweet)
+  const tags = unwrapped.entities?.hashtags ?? unwrapped.legacy?.entities?.hashtags ?? []
   return tags
     .map((h) => h.text ?? '')
     .filter((t) => t.length > 0)
 }
 
 function extractUrls(tweet: RawTweet): string[] {
-  const urlEntities = tweet.entities?.urls ?? []
+  const unwrapped = unwrapTweet(tweet)
+  const urlEntities = unwrapped.entities?.urls ?? unwrapped.legacy?.entities?.urls ?? []
   return urlEntities
     .map((u) => u.expanded_url ?? u.url ?? '')
     .filter((u) => u.length > 0)
@@ -120,9 +186,12 @@ function mediaTypeFromString(type: string | undefined): 'photo' | 'video' | 'gif
 }
 
 function extractMedia(tweet: RawTweet): ParsedMedia[] {
+  const unwrapped = unwrapTweet(tweet)
   const mediaEntities =
-    tweet.extended_entities?.media ??
-    tweet.entities?.media ??
+    unwrapped.extended_entities?.media ??
+    unwrapped.legacy?.extended_entities?.media ??
+    unwrapped.entities?.media ??
+    unwrapped.legacy?.entities?.media ??
     []
 
   return mediaEntities
@@ -213,6 +282,7 @@ interface ConsoleExportBookmark {
   media?: { type?: string; url?: string }[]
   hashtags?: string[]
   urls?: string[]
+  rawTweet?: RawTweet
 }
 
 function isConsoleExportFormat(obj: unknown): obj is { bookmarks: ConsoleExportBookmark[] } {
@@ -225,6 +295,10 @@ function isConsoleExportFormat(obj: unknown): obj is { bookmarks: ConsoleExportB
 }
 
 function convertConsoleExportRow(row: ConsoleExportBookmark): RawTweet {
+  if (row.rawTweet && typeof row.rawTweet === 'object') {
+    return row.rawTweet
+  }
+
   const mediaEntities: TwitterMediaEntity[] = (row.media ?? [])
     .filter((m) => m.url)
     .map((m) => {

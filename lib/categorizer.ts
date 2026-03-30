@@ -4,8 +4,10 @@ import { getCliAvailability, claudePrompt, modelNameToCliAlias } from '@/lib/cla
 import { getCodexCliAvailability, codexPrompt } from '@/lib/codex-cli'
 import { getActiveModel, getProvider } from '@/lib/settings'
 import { AIClient, resolveAIClient } from '@/lib/ai-client'
+import { extractQuoteContext } from '@/lib/quote-context'
 
 const BATCH_SIZE = 20
+const CLI_BATCH_SIZE = 10
 
 const DEFAULT_CATEGORIES = [
   {
@@ -123,6 +125,7 @@ interface BookmarkForCategorization {
   semanticTags?: string[]
   hashtags?: string[]
   tools?: string[]
+  quotedTweet?: string
 }
 
 interface CategoryAssignment {
@@ -168,6 +171,7 @@ function buildCategorizationPrompt(
     if (b.semanticTags?.length) entry.aiTags = b.semanticTags.slice(0, 20).join(', ')
     if (b.hashtags?.length) entry.hashtags = b.hashtags.slice(0, 10).join(', ')
     if (b.tools?.length) entry.tools = b.tools.join(', ')
+    if (b.quotedTweet) entry.quotedPost = b.quotedTweet
     return entry
   })
 
@@ -181,6 +185,7 @@ CATEGORIZATION RULES:
 - Confidence 0.5-1.0: use 0.9+ for obvious fits, 0.6-0.8 for plausible, 0.5 for borderline
 - Priority: specific categories beat "general" — only use "general" when truly nothing else fits
 - Use ALL signals: tweet text, image analysis, OCR text inside images, hashtags, detected tools, semantic AI tags
+- For quote tweets, use quotedPost as primary topic context and treat the user's text as commentary or framing when they differ
 
 SIGNAL WEIGHTING (use all, not just text):
 - Image shows financial chart, price action, wallet UI → finance-crypto (even if tweet text is vague)
@@ -348,6 +353,7 @@ export function mapBookmarkForCategorization(b: {
   text: string
   semanticTags: string | null
   entities: string | null
+  rawJson: string
   mediaItems: { imageTags: string | null }[]
 }): BookmarkForCategorization {
   const allImageTags = b.mediaItems
@@ -370,6 +376,16 @@ export function mapBookmarkForCategorization(b: {
     } catch { /* ignore */ }
   }
 
+  const quoteContext = extractQuoteContext(b.rawJson)
+  const quotedTweet = quoteContext
+    ? [
+        quoteContext.authorName || quoteContext.authorHandle
+          ? `Author: ${quoteContext.authorName ?? ''}${quoteContext.authorHandle ? ` (@${quoteContext.authorHandle.replace(/^@/, '')})` : ''}`.trim()
+          : '',
+        `Text: ${quoteContext.text.slice(0, 400)}`,
+      ].filter(Boolean).join('\n')
+    : undefined
+
   return {
     tweetId: b.tweetId,
     text: b.text,
@@ -377,6 +393,7 @@ export function mapBookmarkForCategorization(b: {
     semanticTags,
     hashtags,
     tools,
+    quotedTweet,
   }
 }
 
@@ -386,6 +403,7 @@ export const BOOKMARK_SELECT = {
   text: true,
   semanticTags: true,
   entities: true,
+  rawJson: true,
   mediaItems: { select: { imageTags: true } },
 } as const
 
@@ -394,20 +412,25 @@ export async function categorizeAll(
   onProgress?: (done: number, total: number) => void,
   force = false,
   shouldAbort?: () => boolean,
+  options: {
+    client?: AIClient | null
+    resolveClient?: boolean
+  } = {},
 ): Promise<void> {
   await seedDefaultCategories()
 
   // Resolve auth once — avoids re-resolving inside every batch call
-  const provider = await getProvider()
-  const keyName = provider === 'openai' ? 'openaiApiKey' : 'anthropicApiKey'
-  const apiKeySetting = await prisma.setting.findUnique({ where: { key: keyName } })
-  let client: AIClient | null = null
-  try {
-    client = await resolveAIClient({ dbKey: apiKeySetting?.value })
-  } catch {
-    // CLI might still work — client stays null
+  let client = options.client ?? null
+  if (options.resolveClient !== false && client === null) {
+    const provider = await getProvider()
+    const keyName = provider === 'openai' ? 'openaiApiKey' : 'anthropicApiKey'
+    const settingRecord = await prisma.setting.findUnique({ where: { key: keyName } })
+    try {
+      client = await resolveAIClient({ dbKey: settingRecord?.value })
+    } catch {
+      // CLI might still work and client can stay null.
+    }
   }
-
   // Load ALL categories (default + custom) for the prompt
   const dbCategories = await prisma.category.findMany({ select: { slug: true, name: true, description: true } })
   const allSlugs = dbCategories.map((c) => c.slug)
@@ -415,7 +438,7 @@ export async function categorizeAll(
     dbCategories.map((c) => [c.slug, c.description?.trim() || c.name]),
   )
 
-  // Get total count for progress reporting (without loading all rows)
+  const batchSize = client ? BATCH_SIZE : CLI_BATCH_SIZE
   let total = 0
   if (bookmarkIds.length > 0) {
     total = bookmarkIds.length
@@ -429,9 +452,9 @@ export async function categorizeAll(
 
   if (bookmarkIds.length > 0) {
     // Specific bookmark IDs — fetch in BATCH_SIZE chunks
-    for (let i = 0; i < bookmarkIds.length; i += BATCH_SIZE) {
+    for (let i = 0; i < bookmarkIds.length; i += batchSize) {
       if (shouldAbort?.()) break
-      const batchIds = bookmarkIds.slice(i, i + BATCH_SIZE)
+      const batchIds = bookmarkIds.slice(i, i + batchSize)
       const rows = await prisma.bookmark.findMany({
         where: { id: { in: batchIds } },
         select: BOOKMARK_SELECT,
@@ -443,7 +466,7 @@ export async function categorizeAll(
       } catch (err) {
         console.error(`Error categorizing batch at index ${i}:`, err)
       }
-      done = Math.min(i + BATCH_SIZE, total)
+      done = Math.min(i + batchSize, total)
       onProgress?.(done, total)
     }
   } else {
@@ -457,7 +480,7 @@ export async function categorizeAll(
       const rows = await prisma.bookmark.findMany({
         where: { ...where, ...(cursor ? { id: { gt: cursor } } : {}) },
         orderBy: { id: 'asc' },
-        take: BATCH_SIZE,
+        take: batchSize,
         select: BOOKMARK_SELECT,
       })
 
@@ -475,7 +498,7 @@ export async function categorizeAll(
       done += rows.length
       onProgress?.(Math.min(done, total), total)
 
-      if (rows.length < BATCH_SIZE) break
+      if (rows.length < batchSize) break
     }
   }
 }

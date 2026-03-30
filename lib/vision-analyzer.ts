@@ -68,7 +68,8 @@ Rules:
 - GOOD tags: "bitcoin price chart", "react hooks", "frustrated man", "gpt-4", "bull market"`
 
 const RETRY_DELAYS_MS = [1500, 4000, 10000]
-const CONCURRENCY = 12
+const SDK_VISION_CONCURRENCY = 12
+const CLI_VISION_CONCURRENCY = 1
 
 /**
  * CLI-based vision analysis: passes the image URL in the prompt text.
@@ -254,7 +255,8 @@ export async function analyzeBatch(
     onProgress?.(1)
     return result
   })
-  const results = await runWithConcurrency(tasks, CONCURRENCY)
+  const concurrency = client ? SDK_VISION_CONCURRENCY : CLI_VISION_CONCURRENCY
+  const results = await runWithConcurrency(tasks, concurrency)
 
   return results.reduce((sum, r) => sum + r, 0)
 }
@@ -273,7 +275,7 @@ export async function analyzeUntaggedImages(client: AIClient, limit = 10): Promi
  * Analyze ALL untagged media items (no limit). Used during full AI categorization.
  */
 export async function analyzeAllUntagged(
-  client: AIClient,
+  client: AIClient | null,
   onProgress?: (total: number) => void,
   shouldAbort?: () => boolean,
 ): Promise<number> {
@@ -315,8 +317,10 @@ export async function analyzeAllUntagged(
 
 // ── Batch semantic enrichment ──────────────────────────────────────────────────
 
-const ENRICH_BATCH_SIZE = 5
-const ENRICH_CONCURRENCY = 2
+const SDK_ENRICH_BATCH_SIZE = 5
+const SDK_ENRICH_CONCURRENCY = 2
+const CLI_ENRICH_BATCH_SIZE = 3
+const CLI_ENRICH_CONCURRENCY = 1
 
 export interface BookmarkForEnrichment {
   id: string
@@ -453,11 +457,13 @@ export async function enrichBatchSemanticTags(
  * with ENRICH_CONCURRENCY parallel batches — 5-10x fewer API calls vs. per-bookmark.
  */
 export async function enrichAllBookmarks(
-  client: AIClient,
+  client: AIClient | null,
   onProgress?: (total: number) => void,
   shouldAbort?: () => boolean,
 ): Promise<number> {
-  const CHUNK = ENRICH_BATCH_SIZE * ENRICH_CONCURRENCY * 2 // fetch ahead of processing
+  const batchSize = client ? SDK_ENRICH_BATCH_SIZE : CLI_ENRICH_BATCH_SIZE
+  const concurrency = client ? SDK_ENRICH_CONCURRENCY : CLI_ENRICH_CONCURRENCY
+  const CHUNK = batchSize * concurrency * 2
   let enriched = 0
   let cursor: string | undefined
 
@@ -514,8 +520,8 @@ export async function enrichAllBookmarks(
 
     // Split into batches and process with concurrency
     const batches: BookmarkForEnrichment[][] = []
-    for (let i = 0; i < toEnrich.length; i += ENRICH_BATCH_SIZE) {
-      batches.push(toEnrich.slice(i, i + ENRICH_BATCH_SIZE))
+    for (let i = 0; i < toEnrich.length; i += batchSize) {
+      batches.push(toEnrich.slice(i, i + batchSize))
     }
 
     const batchTasks = batches.map((batch) => async () => {
@@ -546,7 +552,7 @@ export async function enrichAllBookmarks(
       }
     })
 
-    await runWithConcurrency(batchTasks, ENRICH_CONCURRENCY)
+    await runWithConcurrency(batchTasks, concurrency)
 
     if (rows.length < CHUNK) break
   }

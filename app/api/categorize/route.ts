@@ -5,16 +5,21 @@ import { getActiveModel, getProvider } from '@/lib/settings'
 import {
   seedDefaultCategories,
   categorizeBatch,
+  categorizeAll,
   mapBookmarkForCategorization,
   writeCategoryResults,
   BOOKMARK_SELECT,
 } from '@/lib/categorizer'
 import {
   analyzeItem,
+  analyzeAllUntagged,
   runWithConcurrency,
+  enrichAllBookmarks,
   enrichBatchSemanticTags,
   BookmarkForEnrichment,
 } from '@/lib/vision-analyzer'
+import { getCliAvailability } from '@/lib/claude-cli-auth'
+import { getCodexCliAvailability } from '@/lib/codex-cli'
 import { backfillEntities } from '@/lib/rawjson-extractor'
 import { rebuildFts } from '@/lib/fts'
 
@@ -35,7 +40,6 @@ interface CategorizationState {
   error: string | null
 }
 
-// In-memory state for progress tracking across requests
 const globalState = globalThis as unknown as {
   categorizationState: CategorizationState
   categorizationAbort: boolean
@@ -52,6 +56,7 @@ if (!globalState.categorizationState) {
     error: null,
   }
 }
+
 if (globalState.categorizationAbort === undefined) {
   globalState.categorizationAbort = false
 }
@@ -86,6 +91,7 @@ export async function DELETE(): Promise<NextResponse> {
   if (state.status !== 'running') {
     return NextResponse.json({ error: 'No pipeline running' }, { status: 409 })
   }
+
   globalState.categorizationAbort = true
   setState({ status: 'stopping' })
   return NextResponse.json({ stopped: true })
@@ -93,6 +99,39 @@ export async function DELETE(): Promise<NextResponse> {
 
 const PIPELINE_WORKERS = 5
 const CAT_BATCH_SIZE = 25
+const CLI_PARALLEL_WORKERS = 1
+const CLI_CAT_BATCH_SIZE = 10
+
+function hasExplicitProviderConfig(provider: 'anthropic' | 'openai', dbApiKey: string): boolean {
+  if (dbApiKey.trim()) return true
+
+  if (provider === 'openai') {
+    return Boolean(process.env.OPENAI_API_KEY?.trim() || process.env.OPENAI_BASE_URL?.trim())
+  }
+
+  return Boolean(process.env.ANTHROPIC_API_KEY?.trim() || process.env.ANTHROPIC_BASE_URL?.trim())
+}
+
+async function shouldUseCliOnlyMode(provider: 'anthropic' | 'openai', dbApiKey: string): Promise<boolean> {
+  if (hasExplicitProviderConfig(provider, dbApiKey)) return false
+  return provider === 'openai' ? getCodexCliAvailability() : getCliAvailability()
+}
+
+async function loadBookmarkIdsToProcess(bookmarkIds: string[], force: boolean): Promise<string[]> {
+  if (bookmarkIds.length > 0) return bookmarkIds
+
+  if (force) {
+    const all = await prisma.bookmark.findMany({ select: { id: true }, orderBy: { id: 'asc' } })
+    return all.map((bookmark) => bookmark.id)
+  }
+
+  const unprocessed = await prisma.bookmark.findMany({
+    where: { enrichedAt: null },
+    select: { id: true },
+    orderBy: { id: 'asc' },
+  })
+  return unprocessed.map((bookmark) => bookmark.id)
+}
 
 export async function POST(request: NextRequest): Promise<NextResponse> {
   if (getState().status === 'running' || getState().status === 'stopping') {
@@ -153,97 +192,127 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     const counts = { visionTagged: 0, entitiesExtracted: 0, enriched: 0, categorized: 0 }
 
     try {
+      const useCliOnlyPipeline = bookmarkIds.length === 0 && await shouldUseCliOnlyMode(provider, dbApiKey)
+
       let client: AIClient | null = null
-      try {
-        client = await resolveAIClient({ dbKey: dbApiKey })
-      } catch {
-        // SDK client not available — CLI path may still work (e.g. ChatGPT OAuth via codex exec)
-        console.warn('No SDK client available — will rely on CLI path')
+      if (!useCliOnlyPipeline) {
+        try {
+          client = await resolveAIClient({ dbKey: dbApiKey })
+        } catch {
+          console.warn('No SDK client available, falling back to CLI-compatible flow')
+        }
       }
 
-        await seedDefaultCategories()
+      if (force) {
+        await prisma.mediaItem.updateMany({ where: { imageTags: '{}' }, data: { imageTags: null } })
+        await prisma.bookmark.updateMany({ where: { semanticTags: '[]' }, data: { semanticTags: null } })
+      }
 
-        if (force) {
-          await prisma.mediaItem.updateMany({ where: { imageTags: '{}' }, data: { imageTags: null } })
-          await prisma.bookmark.updateMany({ where: { semanticTags: '[]' }, data: { semanticTags: null } })
-        }
+      if (!shouldAbort()) {
+        setState({ stage: 'entities' })
+        counts.entitiesExtracted = await backfillEntities((updated) => {
+          counts.entitiesExtracted = updated
+          setState({ stageCounts: { ...counts } })
+        }, shouldAbort).catch((err) => {
+          console.error('Entity extraction error:', err)
+          return counts.entitiesExtracted
+        })
+        setState({ stageCounts: { ...counts } })
+      }
 
-        // Stage 1: Entity extraction (free, fast — no API calls)
-        if (!shouldAbort()) {
-          setState({ stage: 'entities' })
-          counts.entitiesExtracted = await backfillEntities((n) => {
-            counts.entitiesExtracted = n
+      const bookmarkIdsToProcess = shouldAbort()
+        ? []
+        : await loadBookmarkIdsToProcess(bookmarkIds, force)
+
+      if (!shouldAbort()) {
+        const runTotal = bookmarkIdsToProcess.length
+
+        if (useCliOnlyPipeline) {
+          setState({ stage: 'vision', done: 0, total: runTotal, stageCounts: { ...counts } })
+          counts.visionTagged = await analyzeAllUntagged(client, (done) => {
+            counts.visionTagged = done
             setState({ stageCounts: { ...counts } })
           }, shouldAbort).catch((err) => {
-            console.error('Entity extraction error:', err)
-            return counts.entitiesExtracted
+            console.error('Vision analysis error:', err)
+            return counts.visionTagged
           })
           setState({ stageCounts: { ...counts } })
-        }
 
-        // Stage 2: Parallel pipeline — vision + enrichment + categorize per bookmark
-        if (!shouldAbort()) {
-          // Fetch all bookmark IDs to process
-          let bookmarkIdsToProcess: string[]
-          if (bookmarkIds.length > 0) {
-            bookmarkIdsToProcess = bookmarkIds
-          } else if (force) {
-            const all = await prisma.bookmark.findMany({ select: { id: true }, orderBy: { id: 'asc' } })
-            bookmarkIdsToProcess = all.map((b) => b.id)
-          } else {
-            const unprocessed = await prisma.bookmark.findMany({
-              where: { enrichedAt: null },
-              select: { id: true },
-              orderBy: { id: 'asc' },
+          if (!shouldAbort()) {
+            setState({ stage: 'enrichment', done: 0, total: runTotal, stageCounts: { ...counts } })
+            counts.enriched = await enrichAllBookmarks(client, (done) => {
+              counts.enriched = done
+              setState({ stageCounts: { ...counts } })
+            }, shouldAbort).catch((err) => {
+              console.error('Enrichment error:', err)
+              return counts.enriched
             })
-            bookmarkIdsToProcess = unprocessed.map((b) => b.id)
+            setState({ stageCounts: { ...counts } })
           }
 
-          const runTotal = bookmarkIdsToProcess.length
+          if (!shouldAbort()) {
+            setState({ stage: 'categorize', done: 0, total: runTotal, stageCounts: { ...counts } })
+            await categorizeAll(
+              bookmarkIdsToProcess,
+              (done, totalCount) => {
+                counts.categorized = done
+                setState({ done, total: totalCount, stageCounts: { ...counts } })
+              },
+              force,
+              shouldAbort,
+              { client, resolveClient: false },
+            ).catch((err) => {
+              console.error('Categorization error:', err)
+              setState({ lastError: err instanceof Error ? err.message.slice(0, 200) : String(err) })
+            })
+          }
+        } else {
+          await seedDefaultCategories()
           setState({ stage: 'parallel', done: 0, total: runTotal, stageCounts: { ...counts } })
 
-          // Load category metadata once (shared across all workers)
           const dbCategories = await prisma.category.findMany({
             select: { slug: true, name: true, description: true },
           })
-          const allSlugs = dbCategories.map((c) => c.slug)
+          const allSlugs = dbCategories.map((category) => category.slug)
           const categoryDescriptions = Object.fromEntries(
-            dbCategories.map((c) => [c.slug, c.description?.trim() || c.name]),
+            dbCategories.map((category) => [category.slug, category.description?.trim() || category.name]),
           )
           const model = await getActiveModel()
+          const catBatchSize = client ? CAT_BATCH_SIZE : CLI_CAT_BATCH_SIZE
+          const workerCount = client ? PIPELINE_WORKERS : CLI_PARALLEL_WORKERS
 
-          // Shared categorization queue (JS single-threaded: splice is atomic vs async)
           const catPending: string[] = []
           let catFlushing = false
 
           async function drainCategorizeQueue(final = false): Promise<void> {
             if (final) {
-              // Wait for any in-progress flush before draining remainder
               while (catFlushing) {
                 await new Promise<void>((resolve) => setTimeout(resolve, 50))
               }
-            } else if (catFlushing || catPending.length < CAT_BATCH_SIZE) {
+            } else if (catFlushing || catPending.length < catBatchSize) {
               return
             }
 
             catFlushing = true
             try {
               while (catPending.length > 0) {
-                if (!final && catPending.length < CAT_BATCH_SIZE) break
-                const ids = catPending.splice(0, CAT_BATCH_SIZE)
+                if (!final && catPending.length < catBatchSize) break
+                const ids = catPending.splice(0, catBatchSize)
                 if (ids.length === 0) break
+
                 const rows = await prisma.bookmark.findMany({
                   where: { id: { in: ids } },
                   select: BOOKMARK_SELECT,
                 })
                 const batch = rows.map(mapBookmarkForCategorization)
+
                 try {
                   const results = await categorizeBatch(batch, client, categoryDescriptions, allSlugs)
                   await writeCategoryResults(results)
                   counts.categorized += ids.length
                   setState({ stageCounts: { ...counts } })
-                } catch (catErr) {
-                  console.error('[parallel] categorize batch error:', catErr)
+                } catch (err) {
+                  console.error('[parallel] categorize batch error:', err)
                 }
               }
             } finally {
@@ -256,7 +325,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
           async function processBookmark(bookmarkId: string): Promise<void> {
             if (shouldAbort()) return
 
-            const bm = await prisma.bookmark.findUnique({
+            const bookmark = await prisma.bookmark.findUnique({
               where: { id: bookmarkId },
               select: {
                 id: true,
@@ -269,62 +338,64 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
                 },
               },
             })
-            if (!bm) return
+            if (!bookmark) return
 
-            // Vision: analyze any untagged media items (SDK or CLI)
             let anyVisionRan = false
-            for (const media of bm.mediaItems) {
+            for (const media of bookmark.mediaItems) {
               if (shouldAbort()) return
               if (media.imageTags !== null) continue
+
               try {
-                await analyzeItem(
+                const analyzed = await analyzeItem(
                   { id: media.id, url: media.url, thumbnailUrl: media.thumbnailUrl, type: media.type },
                   client,
                   model,
                 )
-                anyVisionRan = true
-                counts.visionTagged++
-                setState({ stageCounts: { ...counts } })
+                if (analyzed > 0) {
+                  anyVisionRan = true
+                  counts.visionTagged += analyzed
+                  setState({ stageCounts: { ...counts } })
+                }
               } catch (err) {
                 console.warn('[parallel] vision failed for', media.id, err instanceof Error ? err.message : err)
               }
             }
 
-            // Enrichment: generate semantic tags if not already done
-            if (!bm.semanticTags) {
-              // Re-fetch image tags from DB after vision (or use initial fetch if no vision ran)
+            if (!bookmark.semanticTags) {
               const imageTags = anyVisionRan
                 ? (
                     await prisma.mediaItem.findMany({
-                      where: { bookmarkId: bm.id, type: { in: ['photo', 'gif', 'video'] } },
+                      where: { bookmarkId: bookmark.id, type: { in: ['photo', 'gif', 'video'] } },
                       select: { imageTags: true },
                     })
                   )
-                    .map((m) => m.imageTags)
-                    .filter((t): t is string => t !== null && t !== '' && t !== '{}')
-                : bm.mediaItems
-                    .map((m) => m.imageTags)
-                    .filter((t): t is string => t !== null && t !== '' && t !== '{}')
+                    .map((item) => item.imageTags)
+                    .filter((value): value is string => value !== null && value !== '' && value !== '{}')
+                : bookmark.mediaItems
+                    .map((item) => item.imageTags)
+                    .filter((value): value is string => value !== null && value !== '' && value !== '{}')
 
-              if (imageTags.length === 0 && bm.text.length < 20) {
-                // Trivial bookmark — skip enrichment
-                await prisma.bookmark.update({ where: { id: bm.id }, data: { semanticTags: '[]' } })
+              if (imageTags.length === 0 && bookmark.text.length < 20) {
+                await prisma.bookmark.update({ where: { id: bookmark.id }, data: { semanticTags: '[]' } })
               } else {
                 let entities: BookmarkForEnrichment['entities'] = undefined
-                if (bm.entities) {
+                if (bookmark.entities) {
                   try {
-                    entities = JSON.parse(bm.entities) as BookmarkForEnrichment['entities']
-                  } catch { /* ignore */ }
+                    entities = JSON.parse(bookmark.entities) as BookmarkForEnrichment['entities']
+                  } catch {
+                    // Ignore malformed entity payloads.
+                  }
                 }
+
                 try {
                   const results = await enrichBatchSemanticTags(
-                    [{ id: bm.id, text: bm.text, imageTags, entities }],
+                    [{ id: bookmark.id, text: bookmark.text, imageTags, entities }],
                     client,
                   )
                   const result = results[0]
                   if (result?.tags.length) {
                     await prisma.bookmark.update({
-                      where: { id: bm.id },
+                      where: { id: bookmark.id },
                       data: {
                         semanticTags: JSON.stringify(result.tags),
                         enrichmentMeta: JSON.stringify({
@@ -338,27 +409,25 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
                     setState({ stageCounts: { ...counts } })
                   }
                 } catch (err) {
-                  console.warn('[parallel] enrichment failed for', bm.id, err instanceof Error ? err.message : err)
+                  console.warn('[parallel] enrichment failed for', bookmark.id, err instanceof Error ? err.message : err)
                 }
               }
             }
 
-            // Queue for categorization
-            catPending.push(bm.id)
+            catPending.push(bookmark.id)
             processedCount++
             setState({ done: processedCount, stageCounts: { ...counts } })
             await drainCategorizeQueue()
           }
 
-          // Run all bookmark workers with bounded concurrency
-          const tasks = bookmarkIdsToProcess.map((id) => () => processBookmark(id))
+          const tasks = bookmarkIdsToProcess.map((bookmarkId) => () => processBookmark(bookmarkId))
           try {
-            await runWithConcurrency(tasks, PIPELINE_WORKERS)
+            await runWithConcurrency(tasks, workerCount)
           } finally {
-            // Always drain remaining items even if some workers threw
             await drainCategorizeQueue(true)
           }
         }
+      }
     } catch (err) {
       console.error('Pipeline error:', err)
       setState({ lastError: err instanceof Error ? err.message.slice(0, 200) : String(err) })
